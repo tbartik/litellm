@@ -6257,7 +6257,7 @@ def test_build_key_filter_conditions_agent_id_narrows_visibility():
 
 def test_build_key_filter_conditions_user_email_ids_narrow_visibility():
     """
-    Filtering /key/list by user_email resolves to a list of user IDs which must
+    Deleted-key listings resolve user_email to a list of user IDs which must
     be ANDed on top of the caller's visibility conditions (narrow, never widen).
     An email that matches no users must produce a match-nothing filter rather
     than being dropped (dropping it would return every visible key).
@@ -6309,20 +6309,49 @@ def test_build_key_filter_conditions_user_email_ids_narrow_visibility():
         include_created_by_keys=False,
     )
     assert '"in"' not in json.dumps(where_without)
+    assert "litellm_user_table" not in json.dumps(where_without)
+
+
+def test_build_key_filter_conditions_user_email_relation_filter():
+    """
+    A live-table user_email filter must be expressed as a relation condition
+    (DB-side semi-join to the user table) ANDed on top of the caller's
+    visibility conditions, so results are complete without materializing
+    user ids in the proxy.
+    """
+    from litellm.proxy.management_endpoints.key_management_endpoints import (
+        _build_key_filter_conditions,
+    )
+
+    where = _build_key_filter_conditions(
+        user_id="some-user",
+        team_id=None,
+        organization_id=None,
+        key_alias=None,
+        key_hash=None,
+        exclude_team_id=None,
+        admin_team_ids=["team-a"],
+        member_team_ids=None,
+        include_created_by_keys=False,
+        user_email_filter="alias@example.com",
+    )
+    assert where.get("AND"), f"expected top-level AND, got: {where}"
+    assert {
+        "litellm_user_table": {"is": {"user_email": {"contains": "alias@example.com", "mode": "insensitive"}}}
+    } in where["AND"], f"relation filter not ANDed: {where}"
 
 
 @pytest.mark.asyncio
-async def test_list_keys_user_email_resolves_to_user_ids():
+async def test_list_keys_user_email_passes_filter_to_helper():
     """
-    list_keys must resolve the user_email filter to user IDs via a raw
-    id-only case-insensitive substring lookup on the user table and pass
-    them to _list_key_helper. No email filter (including the Query default
-    object from direct calls) must skip the lookup entirely.
+    list_keys must pass the user_email filter through to _list_key_helper
+    verbatim without resolving anything itself. No email filter (including
+    the Query default object from direct calls) must pass None.
     """
     from unittest.mock import Mock
 
     mock_prisma_client = AsyncMock()
-    mock_query_raw = AsyncMock(return_value=[{"user_id": "user-1"}, {"user_id": "user-2"}])
+    mock_query_raw = AsyncMock(return_value=[])
     mock_prisma_client.db.query_raw = mock_query_raw
     mock_list_key_helper = AsyncMock(
         return_value={"keys": [], "total_count": 0, "current_page": 1, "total_pages": 0}
@@ -6348,33 +6377,71 @@ async def test_list_keys_user_email_resolves_to_user_ids():
             include_created_by_keys=False,
             status=None,
         )
-        sql, pattern, limit = mock_query_raw.call_args.args
-        assert "ILIKE" in sql and 'FROM "LiteLLM_UserTable"' in sql
-        assert pattern == "%alias@example.com%"
-        assert limit == 50_001, "lookup must be bounded so an over-broad fragment cannot fetch the whole table"
-        assert mock_list_key_helper.call_args.kwargs["user_ids_for_email"] == ["user-1", "user-2"]
-
-        mock_query_raw.return_value = []
-        await list_keys(
-            request=Mock(),
-            user_api_key_dict=admin,
-            user_email="nobody@example.com",
-            include_team_keys=False,
-            include_created_by_keys=False,
-            status=None,
-        )
-        assert mock_list_key_helper.call_args.kwargs["user_ids_for_email"] == []
-
-        mock_query_raw.reset_mock()
-        await list_keys(
-            request=Mock(),
-            user_api_key_dict=admin,
-            include_team_keys=False,
-            include_created_by_keys=False,
-            status=None,
-        )
         mock_query_raw.assert_not_called()
-        assert mock_list_key_helper.call_args.kwargs["user_ids_for_email"] is None
+        assert mock_list_key_helper.call_args.kwargs["user_email_filter"] == "alias@example.com"
+
+        await list_keys(
+            request=Mock(),
+            user_api_key_dict=admin,
+            include_team_keys=False,
+            include_created_by_keys=False,
+            status=None,
+        )
+        assert mock_list_key_helper.call_args.kwargs["user_email_filter"] is None
+
+
+@pytest.mark.asyncio
+async def test_list_key_helper_user_email_routes_live_vs_deleted():
+    """
+    Live listings must filter via the user relation (no id materialization);
+    deleted listings have no relation, so the email must resolve to user ids
+    first and land as a user_id in-filter.
+    """
+    mock_prisma_client = AsyncMock()
+    mock_query_raw = AsyncMock(return_value=[{"user_id": "user-1"}])
+    mock_prisma_client.db.query_raw = mock_query_raw
+    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+    mock_prisma_client.db.litellm_verificationtoken.count = AsyncMock(return_value=0)
+    mock_prisma_client.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[])
+    mock_prisma_client.db.litellm_deletedverificationtoken.count = AsyncMock(return_value=0)
+
+    await _list_key_helper(
+        prisma_client=mock_prisma_client,
+        page=1,
+        size=10,
+        user_id=None,
+        team_id=None,
+        organization_id=None,
+        key_alias=None,
+        key_hash=None,
+        user_email_filter="alias@example.com",
+    )
+    mock_query_raw.assert_not_called()
+    live_where = mock_prisma_client.db.litellm_verificationtoken.find_many.call_args.kwargs["where"]
+    assert {
+        "litellm_user_table": {"is": {"user_email": {"contains": "alias@example.com", "mode": "insensitive"}}}
+    } in live_where["AND"], f"live listing must use the relation filter: {live_where}"
+
+    await _list_key_helper(
+        prisma_client=mock_prisma_client,
+        page=1,
+        size=10,
+        user_id=None,
+        team_id=None,
+        organization_id=None,
+        key_alias=None,
+        key_hash=None,
+        status="deleted",
+        user_email_filter="alias@example.com",
+    )
+    mock_query_raw.assert_called_once()
+    deleted_where = mock_prisma_client.db.litellm_deletedverificationtoken.find_many.call_args.kwargs["where"]
+    assert {"user_id": {"in": ["user-1"]}} in deleted_where["AND"], (
+        f"deleted listing must fall back to the resolved id in-filter: {deleted_where}"
+    )
+    assert "litellm_user_table" not in json.dumps(deleted_where), (
+        "deleted table has no user relation; a relation filter there would error"
+    )
 
 
 @pytest.mark.asyncio

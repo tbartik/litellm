@@ -5182,7 +5182,9 @@ USER_EMAIL_KEY_FILTER_MAX_USERS = 50_000
 async def _resolve_user_ids_for_email_filter(prisma_client: PrismaClient, user_email: str) -> List[str]:
     """Resolve a user_email fragment to the complete set of matching user IDs.
 
-    Raw SQL keeps this bounded: only the user_id column is fetched (find_many
+    Only used for the deleted-keys table, which has no relation to the user
+    table; live keys filter via the litellm_user_table relation instead. Raw
+    SQL keeps this bounded: only the user_id column is fetched (find_many
     materializes full rows), and LIKE wildcards in the fragment are escaped so
     user input cannot widen the match. Matching more than
     USER_EMAIL_KEY_FILTER_MAX_USERS users is refused rather than truncated:
@@ -5220,7 +5222,7 @@ async def list_keys(
     ),
     user_email: str | None = Query(
         None,
-        description="Filter keys by the owning user's email. Case-insensitive substring match against the user table; only keys whose user_id belongs to a matching user are returned. Fragments matching more than 50,000 users are rejected with a 400.",
+        description="Filter keys by the owning user's email. Case-insensitive substring match against the user table; only keys whose user_id belongs to a matching user are returned. For status=deleted, fragments matching more than 50,000 users are rejected with a 400.",
     ),
     team_id: Optional[str] = Query(None, description="Filter keys by team ID"),
     organization_id: Optional[str] = Query(None, description="Filter keys by organization ID"),
@@ -5350,12 +5352,6 @@ async def list_keys(
         if not user_id and not is_proxy_admin:
             user_id = user_api_key_dict.user_id
 
-        user_ids_for_email = (
-            await _resolve_user_ids_for_email_filter(prisma_client, user_email)
-            if user_email and isinstance(user_email, str)
-            else None
-        )
-
         response = await _list_key_helper(
             prisma_client=prisma_client,
             page=page,
@@ -5378,7 +5374,7 @@ async def list_keys(
             agent_id=agent_id,
             use_substring_matching=use_substring_matching,
             expires_filter=expires if isinstance(expires, str) else None,
-            user_ids_for_email=user_ids_for_email,
+            user_email_filter=user_email if user_email and isinstance(user_email, str) else None,
         )
 
         verbose_proxy_logger.debug("Successfully prepared response")
@@ -5608,6 +5604,7 @@ def _build_key_filter_conditions(
     use_substring_matching: bool = False,
     expires_filter: str | None = None,
     user_ids_for_email: List[str] | None = None,
+    user_email_filter: str | None = None,
 ) -> Dict[str, Union[str, Dict[str, Any], List[Dict[str, Any]]]]:
     """Build filter conditions for key listing.
 
@@ -5717,6 +5714,13 @@ def _build_key_filter_conditions(
         where = {"AND": [where, {"agent_id": agent_id}]}
     if user_ids_for_email is not None:
         where = {"AND": [where, {"user_id": {"in": user_ids_for_email}}]}
+    if user_email_filter:
+        where = {
+            "AND": [
+                where,
+                {"litellm_user_table": {"is": {"user_email": {"contains": user_email_filter, "mode": "insensitive"}}}},
+            ]
+        }
     if expires_filter is not None and expires_filter in VALID_EXPIRES_FILTER_VALUES:
         where = {"AND": [where, _build_expires_where_clause(expires_filter, datetime.now(timezone.utc))]}
 
@@ -5749,7 +5753,7 @@ async def _list_key_helper(
     agent_id: Optional[str] = None,
     use_substring_matching: bool = False,
     expires_filter: str | None = None,
-    user_ids_for_email: List[str] | None = None,
+    user_email_filter: str | None = None,
 ) -> KeyListResponseObject:
     """
     Helper function to list keys
@@ -5773,6 +5777,18 @@ async def _list_key_helper(
             "total_pages": int,
         }
     """
+    # Determine which table to query based on status
+    use_deleted_table = status == "deleted"
+
+    # The deleted-keys table has no relation to the user table (its rows may
+    # reference users that no longer exist), so an email filter there falls
+    # back to resolving user ids up front; live keys filter via the relation.
+    user_ids_for_email = (
+        await _resolve_user_ids_for_email_filter(prisma_client, user_email_filter)
+        if user_email_filter is not None and use_deleted_table
+        else None
+    )
+
     where = _build_key_filter_conditions(
         user_id=user_id,
         team_id=team_id,
@@ -5789,6 +5805,7 @@ async def _list_key_helper(
         use_substring_matching=use_substring_matching,
         expires_filter=expires_filter,
         user_ids_for_email=user_ids_for_email,
+        user_email_filter=user_email_filter if not use_deleted_table else None,
     )
 
     # Calculate skip for pagination
@@ -5799,9 +5816,6 @@ async def _list_key_helper(
     order_by: Optional[Dict[str, str]] = (
         _validate_sort_params(sort_by, sort_order) if sort_by is not None and isinstance(sort_by, str) else None
     )
-
-    # Determine which table to query based on status
-    use_deleted_table = status == "deleted"
 
     # Fetch keys with pagination
     if use_deleted_table:
